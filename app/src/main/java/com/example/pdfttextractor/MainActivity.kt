@@ -165,7 +165,7 @@ class MainActivity : ComponentActivity() {
 
         searchInput = EditText(this).apply {
             hint = "Search extracted text"
-            singleLine = true
+            setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setOnEditorActionListener { _, actionId, event ->
