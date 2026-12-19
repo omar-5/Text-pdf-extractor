@@ -5,16 +5,22 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
+import android.text.InputType
+import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
 import android.util.JsonReader
 import android.util.JsonToken
 import android.util.JsonWriter
+import android.view.KeyEvent
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -37,10 +43,33 @@ private data class ExtractionSection(
     val error: String? = null
 )
 
+private data class SearchableSection(
+    val text: String,
+    val start: Int,
+    val page: Int?
+)
+
+private data class SearchMatch(
+    val start: Int,
+    val end: Int,
+    val page: Int?
+)
+
 class MainActivity : ComponentActivity() {
     private lateinit var statusView: TextView
     private lateinit var extractionView: TextView
+    private lateinit var searchInput: EditText
+    private lateinit var searchFeedbackView: TextView
+    private lateinit var previousMatchButton: Button
+    private lateinit var nextMatchButton: Button
+    private lateinit var extractionScrollView: ScrollView
     private var currentSections: List<ExtractionSection>? = null
+    private var baseExtraction = SpannableStringBuilder()
+    private var searchableSections: List<SearchableSection> = emptyList()
+    private var matches: List<SearchMatch> = emptyList()
+    private var searchHighlightSpans = mutableListOf<BackgroundColorSpan>()
+    private var currentMatchIndex = -1
+    private var searchRequestId = 0
 
     private val openPdf = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -50,7 +79,9 @@ class MainActivity : ComponentActivity() {
             ?: return@registerForActivityResult
 
         statusView.text = "Extracting text..."
-        extractionView.text = ""
+        baseExtraction = SpannableStringBuilder()
+        searchableSections = emptyList()
+        resetSearch(clearQuery = true)
         currentSections = null
         Thread {
             val extractedSections = try {
@@ -132,6 +163,62 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { loadExtraction() }
         }
 
+        searchInput = EditText(this).apply {
+            hint = "Search extracted text"
+            singleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setOnEditorActionListener { _, actionId, event ->
+                val enterPressed = event?.let {
+                    it.keyCode == KeyEvent.KEYCODE_ENTER && it.action == KeyEvent.ACTION_DOWN
+                } == true
+                if (actionId == EditorInfo.IME_ACTION_SEARCH || enterPressed) {
+                    searchExtraction()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        val searchButton = Button(this).apply {
+            text = "Search"
+            setOnClickListener { searchExtraction() }
+        }
+
+        val clearButton = Button(this).apply {
+            text = "Clear"
+            setOnClickListener { resetSearch(clearQuery = true) }
+        }
+
+        val searchControls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(searchInput, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(searchButton)
+            addView(clearButton)
+        }
+
+        previousMatchButton = Button(this).apply {
+            text = "Previous"
+            isEnabled = false
+            setOnClickListener { showAdjacentMatch(-1) }
+        }
+
+        nextMatchButton = Button(this).apply {
+            text = "Next"
+            isEnabled = false
+            setOnClickListener { showAdjacentMatch(1) }
+        }
+
+        searchFeedbackView = TextView(this)
+
+        val matchControls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(previousMatchButton)
+            addView(nextMatchButton)
+            addView(searchFeedbackView, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+
         val savedExtractionButtons = LinearLayout(this).apply {
             addView(saveButton, LinearLayout.LayoutParams(0, -2, 1f))
             addView(loadButton, LinearLayout.LayoutParams(0, -2, 1f))
@@ -150,10 +237,12 @@ class MainActivity : ComponentActivity() {
         val output = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(statusView)
+            addView(searchControls)
+            addView(matchControls)
             addView(extractionView)
         }
 
-        val scrollView = ScrollView(this).apply {
+        extractionScrollView = ScrollView(this).apply {
             addView(output)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -164,12 +253,13 @@ class MainActivity : ComponentActivity() {
 
         root.addView(openButton)
         root.addView(savedExtractionButtons)
-        root.addView(scrollView)
+        root.addView(extractionScrollView)
         setContentView(root)
     }
 
     private fun showSections(sections: List<ExtractionSection>) {
         val output = SpannableStringBuilder()
+        val searchable = mutableListOf<SearchableSection>()
         sections.forEachIndexed { index, section ->
             if (index > 0) output.append("\n\n")
 
@@ -199,15 +289,166 @@ class MainActivity : ComponentActivity() {
                 output.length,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             )
-            output.append(
-                when {
-                    section.error != null -> "Could not parse this page: ${section.error}"
-                    section.text.isBlank() -> "No text found on this page."
-                    else -> section.text
+            when {
+                section.error != null -> output.append("Could not parse this page: ${section.error}")
+                section.text.isBlank() -> output.append("No text found on this page.")
+                else -> {
+                    searchable.add(
+                        SearchableSection(
+                            text = section.text,
+                            start = output.length,
+                            page = section.pageStart
+                        )
+                    )
+                    output.append(section.text)
                 }
+            }
+        }
+        baseExtraction = output
+        searchableSections = searchable
+        resetSearch(clearQuery = true)
+    }
+
+    private fun searchExtraction() {
+        val query = searchInput.text.toString()
+        if (query.isBlank()) {
+            resetSearch(clearQuery = false)
+            return
+        }
+
+        val requestId = ++searchRequestId
+        val sections = searchableSections
+        matches = emptyList()
+        searchHighlightSpans.clear()
+        currentMatchIndex = -1
+        extractionView.text = SpannableStringBuilder(baseExtraction)
+        searchFeedbackView.text = "Searching..."
+        previousMatchButton.isEnabled = false
+        nextMatchButton.isEnabled = false
+
+        Thread {
+            val foundMatches = findMatches(query, sections)
+            runOnUiThread {
+                if (requestId != searchRequestId) return@runOnUiThread
+                showMatches(foundMatches)
+            }
+        }.start()
+    }
+
+    private fun showMatches(foundMatches: List<SearchMatch>) {
+        matches = foundMatches
+        currentMatchIndex = -1
+        searchHighlightSpans = mutableListOf()
+        val highlightedText = SpannableStringBuilder(baseExtraction)
+        matches.forEach { match ->
+            val span = BackgroundColorSpan(Color.YELLOW)
+            highlightedText.setSpan(
+                span,
+                match.start,
+                match.end,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            searchHighlightSpans.add(span)
+        }
+        extractionView.text = highlightedText
+
+        if (matches.isEmpty()) {
+            searchFeedbackView.text = "No matches found"
+            previousMatchButton.isEnabled = false
+            nextMatchButton.isEnabled = false
+            return
+        }
+
+        previousMatchButton.isEnabled = true
+        nextMatchButton.isEnabled = true
+        setCurrentMatch(0)
+    }
+
+    private fun resetSearch(clearQuery: Boolean) {
+        searchRequestId++
+        matches = emptyList()
+        searchHighlightSpans.clear()
+        currentMatchIndex = -1
+        if (::searchInput.isInitialized && clearQuery) searchInput.text.clear()
+        if (::searchFeedbackView.isInitialized) searchFeedbackView.text = ""
+        if (::previousMatchButton.isInitialized) previousMatchButton.isEnabled = false
+        if (::nextMatchButton.isInitialized) nextMatchButton.isEnabled = false
+        if (::extractionView.isInitialized) {
+            extractionView.text = SpannableStringBuilder(baseExtraction)
+        }
+    }
+
+    private fun showAdjacentMatch(direction: Int) {
+        if (matches.isEmpty()) return
+        val nextIndex = (currentMatchIndex + direction + matches.size) % matches.size
+        setCurrentMatch(nextIndex)
+    }
+
+    private fun setCurrentMatch(index: Int) {
+        val text = extractionView.text as Spannable
+        if (currentMatchIndex >= 0) {
+            val previousMatch = matches[currentMatchIndex]
+            text.removeSpan(searchHighlightSpans[currentMatchIndex])
+            val normalSpan = BackgroundColorSpan(Color.YELLOW)
+            text.setSpan(
+                normalSpan,
+                previousMatch.start,
+                previousMatch.end,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            searchHighlightSpans[currentMatchIndex] = normalSpan
+        }
+
+        currentMatchIndex = index
+        val match = matches[index]
+        text.removeSpan(searchHighlightSpans[index])
+        val currentSpan = BackgroundColorSpan(Color.rgb(255, 165, 0))
+        text.setSpan(
+            currentSpan,
+            match.start,
+            match.end,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        searchHighlightSpans[index] = currentSpan
+        searchFeedbackView.text = buildString {
+            append("${matches.size} matches found - Match ${index + 1} of ${matches.size}")
+            match.page?.let { append(" - Page $it") }
+        }
+        scrollToMatch(match.start)
+    }
+
+    private fun scrollToMatch(offset: Int) {
+        extractionView.post {
+            val layout = extractionView.layout ?: return@post
+            val line = layout.getLineForOffset(offset)
+            extractionScrollView.smoothScrollTo(
+                0,
+                extractionView.top + layout.getLineTop(line)
             )
         }
-        extractionView.text = output
+    }
+
+    private fun findMatches(
+        query: String,
+        sections: List<SearchableSection>
+    ): List<SearchMatch> {
+        val foundMatches = mutableListOf<SearchMatch>()
+        sections.forEach { section ->
+            var searchFrom = 0
+            while (searchFrom <= section.text.length - query.length) {
+                val index = section.text.indexOf(query, searchFrom, ignoreCase = true)
+                if (index < 0) break
+                foundMatches.add(
+                    SearchMatch(
+                        start = section.start + index,
+                        end = section.start + index + query.length,
+                        page = section.page
+                    )
+                )
+                searchFrom = index + query.length
+            }
+        }
+        return foundMatches
     }
 
     private fun saveExtraction() {
