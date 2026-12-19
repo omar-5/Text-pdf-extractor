@@ -14,6 +14,10 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 
+private val pageNumberLine = Regex(
+    """(?i)^\s*[-|]?\s*(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?\s*[-|]?\s*$"""
+)
+
 class MainActivity : ComponentActivity() {
     private lateinit var statusView: TextView
 
@@ -29,7 +33,16 @@ class MainActivity : ComponentActivity() {
             val extractedText = try {
                 contentResolver.openInputStream(uri)?.use { input ->
                     PDDocument.load(input).use { document ->
-                        PDFTextStripper().getText(document)
+                        (1..document.numberOfPages)
+                            .map { pageNumber ->
+                                val pageText = PDFTextStripper().apply {
+                                    startPage = pageNumber
+                                    endPage = pageNumber
+                                }.getText(document)
+                                removePageNumberLines(pageText)
+                            }
+                            .filter { it.isNotBlank() }
+                            .joinToString("\n\n")
                     }
                 } ?: "Could not open the selected PDF."
             } catch (error: Exception) {
@@ -70,6 +83,7 @@ class MainActivity : ComponentActivity() {
         statusView = TextView(this).apply {
             text = "Select a PDF to extract its text."
             textSize = 16f
+            setTextIsSelectable(true)
         }
 
         val scrollView = ScrollView(this).apply {
@@ -85,4 +99,15 @@ class MainActivity : ComponentActivity() {
         root.addView(scrollView)
         setContentView(root)
     }
+}
+
+private fun removePageNumberLines(pageText: String): String {
+    val lines = pageText.lines()
+    val firstContentLine = lines.indexOfFirst { it.isNotBlank() }
+    val lastContentLine = lines.indexOfLast { it.isNotBlank() }
+
+    return lines.filterIndexed { index, line ->
+        val isPageBoundary = index == firstContentLine || index == lastContentLine
+        !isPageBoundary || !pageNumberLine.matches(line)
+    }.joinToString("\n").trim()
 }
